@@ -50,6 +50,25 @@ function resolveUrl(base, u) {
   }
 }
 
+// Một số CDN (VD streamvsmov của Phim4K) giấu segment MPEG-TS sau một ảnh PNG giả
+// (đuôi .png, content-type image/png). Trình phát như ffmpeg/mpv/ExoPlayer từ chối
+// những segment này. Hàm dưới cắt phần ảnh, chỉ giữ lại dữ liệu MPEG-TS thật.
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const FAKE_IMAGE_URL = /\.(png|jpe?g|gif|webp)(\?|$)/i;
+
+function stripFakeImageHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 188 * 5) return null;
+  if (!buf.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) return null;
+  // MPEG-TS thật: byte đồng bộ 0x47 lặp lại mỗi 188 byte
+  const limit = Math.min(buf.length - 188 * 4, 65536);
+  for (let o = 0; o < limit; o++) {
+    if (buf[o] === 0x47 && buf[o + 188] === 0x47 && buf[o + 376] === 0x47 && buf[o + 564] === 0x47) {
+      return buf.subarray(o);
+    }
+  }
+  return null;
+}
+
 // Chỉnh sửa playlist: mọi URI con (segment/key/variant) đều trỏ về proxy
 function rewriteM3u8(text, targetUrl, ref, origin, base) {
   return text
@@ -101,13 +120,34 @@ router.get('/hls/seg', async (req, res) => {
   const origin = b64d(req.query.origin);
   if (!/^https?:/i.test(target)) return res.status(400).send('bad url');
   try {
-    const up = await fetch(target, { headers: upstreamHeaders(ref, origin, req.headers.range), redirect: 'follow' });
+    // Segment giả dạng ảnh phải tải nguyên file (không Range) mới cắt được phần ảnh
+    const looksLikeImage = FAKE_IMAGE_URL.test(target);
+    const up = await fetch(target, {
+      headers: upstreamHeaders(ref, origin, looksLikeImage ? '' : req.headers.range),
+      redirect: 'follow'
+    });
     const ct = up.headers.get('content-type') || '';
     if (/mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target)) {
       // playlist biến thể lọt vào seg -> rewrite luôn
       const text = await up.text();
       res.set('Content-Type', 'application/vnd.apple.mpegurl');
       return res.send(rewriteM3u8(text, up.url || target, ref, origin, base));
+    }
+    if (looksLikeImage || /^image\//i.test(ct)) {
+      const raw = Buffer.from(await up.arrayBuffer());
+      const ts = stripFakeImageHeader(raw);
+      res.set('Cache-Control', 'no-cache');
+      if (ts) {
+        res.status(200);
+        res.set('Content-Type', 'video/mp2t');
+        res.set('Content-Length', String(ts.length));
+        return res.end(ts);
+      }
+      // ảnh thật (hoặc không nhận ra) -> trả nguyên bản
+      res.status(up.status);
+      if (ct) res.set('Content-Type', ct);
+      res.set('Content-Length', String(raw.length));
+      return res.end(raw);
     }
     res.status(up.status);
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
@@ -122,4 +162,4 @@ router.get('/hls/seg', async (req, res) => {
   }
 });
 
-module.exports = { router, getBaseUrl, b64e, b64d };
+module.exports = { router, getBaseUrl, b64e, b64d, stripFakeImageHeader };
