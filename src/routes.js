@@ -9,6 +9,17 @@ const { cached, getJson } = require('./utils');
 const { router: hlsRouter, getBaseUrl, b64e } = require('./hls-proxy');
 const { buildManifest, enabledProviders } = require('./manifest');
 const { sortStreams } = require('./stream-rank');
+const { linkImdbIds } = require('./imdb-link');
+
+// IMDb ID -> các ID gốc (kk_..., p4k_...) từng xuất hiện trong catalog. Nhờ vậy khi Nuvio hỏi
+// nguồn theo IMDb ID, phim gốc trong catalog luôn hiện dù tìm theo tên không ra.
+const imdbOrigins = new Map();
+function registerImdbOrigin(imdbId, originalId) {
+  if (!imdbId || !originalId) return;
+  if (!imdbOrigins.has(imdbId)) imdbOrigins.set(imdbId, new Set());
+  imdbOrigins.get(imdbId).add(originalId);
+  if (imdbOrigins.size > 3000) imdbOrigins.delete(imdbOrigins.keys().next().value);
+}
 
 // ---------- Khởi tạo provider ----------
 const CTORS = {
@@ -217,16 +228,28 @@ router.get('/stream/:type/:id.json', async (req, res) => {
     } else if (parsed) {
       // IMDb ID -> tra tên phim từ Cinemeta rồi hỏi từng nguồn
       const meta = await cinemeta.getMeta(type, parsed.imdbId);
-      if (meta) {
-        streams = await collectFromProviders(Object.values(providers), {
-          imdbId: parsed.imdbId,
-          title: meta.name,
-          year: meta.year,
-          type,
-          season: parsed.season,
-          episode: parsed.episode
-        });
-      }
+      const searched = meta
+        ? collectFromProviders(Object.values(providers), {
+            imdbId: parsed.imdbId,
+            title: meta.name,
+            year: meta.year,
+            type,
+            season: parsed.season,
+            episode: parsed.episode
+          })
+        : Promise.resolve([]);
+      // Phim gốc đã biết từ catalog (kk_..., p4k_...): lấy thẳng theo slug
+      const known = [...(imdbOrigins.get(parsed.imdbId) || [])]
+        .map((id) => parseId(id))
+        .filter((x) => x && x.provider)
+        .map((x) =>
+          withTimeout(
+            Promise.resolve().then(() => x.provider.streamsFromSlug(x.slug, type, parsed.season, parsed.episode)),
+            PROVIDER_TIMEOUT_MS
+          ).catch(() => [])
+        );
+      const lists = await Promise.all([searched, ...known]);
+      streams = lists.flat().filter(Boolean);
     }
   } catch (e) {
     console.warn('[stream] lỗi:', e.message);
@@ -262,7 +285,15 @@ async function catalogSend(req, res) {
   const extra = req._extra || {};
   if (process.env.DEBUG) console.log('[catalog]', providerId, kind, JSON.stringify(extra));
   const key = `cat:${providerId}:${kind}:${type}:${extra.search || ''}|${extra.genre || ''}|${extra.skip || 0}`;
-  const metas = await cached(key, 10 * 60 * 1000, () => p.listCatalog(kind, extra));
+  const metas = await cached(key, 10 * 60 * 1000, async () => {
+    const list = ((await p.listCatalog(kind, extra)) || [])
+      .filter((m) => m && m.id)
+      .filter((m) => !m.type || m.type === type);
+    // ID IMDb (đã được Cinemeta xác nhận) thay cho ID riêng của nguồn
+    return CONFIG.catalogImdbIds
+      ? linkImdbIds(list, { type, getMeta: cinemeta.getMeta, register: registerImdbOrigin })
+      : list;
+  });
   const filtered = (metas || [])
     .filter((m) => m && m.id)
     .filter((m) => !m.type || m.type === type);

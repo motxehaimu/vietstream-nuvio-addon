@@ -110,6 +110,8 @@ const CONFIG = {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   // Danh sách nguồn được bọc qua HLS proxy của addon ("*" = tất cả, "none" = không nguồn nào)
   proxyProviders: csv('PROXY_PROVIDERS', ['nguonc', 'phim4k']),
+  // Đổi ID phim trong catalog sang IMDb (tt...) để addon khác cũng hiện nguồn. Đặt 0 để tắt.
+  catalogImdbIds: process.env.CATALOG_IMDB_IDS !== '0',
   manifest: {
     id: 'community.vietstream',
     version: process.env.VERSION || '1.1.0',
