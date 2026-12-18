@@ -8,6 +8,7 @@ const cinemeta = require('./cinemeta');
 const { cached, getJson } = require('./utils');
 const { router: hlsRouter, getBaseUrl, b64e } = require('./hls-proxy');
 const { buildManifest, enabledProviders } = require('./manifest');
+const { sortStreams } = require('./stream-rank');
 
 // ---------- Khởi tạo provider ----------
 const CTORS = {
@@ -75,13 +76,17 @@ function shouldProxy(providerId) {
   return list.includes('*') || list.includes(providerId);
 }
 
+// Trả về BẢN SAO (stream có thể nằm trong cache, không được sửa tại chỗ — nếu không
+// lần sau sẽ bọc proxy chồng lên URL đã bọc).
 function wrapProxy(stream, baseUrl) {
   const pid = stream._providerId;
-  if (stream.url && shouldProxy(pid)) {
-    const h = (stream.behaviorHints && stream.behaviorHints.proxyHeaders && stream.behaviorHints.proxyHeaders.request) || {};
-    stream.url = `${baseUrl}/hls/manifest.m3u8?url=${b64e(stream.url)}&ref=${b64e(h.Referer || '')}&origin=${b64e(h.Origin || '')}`;
+  const out = { ...stream };
+  Object.defineProperty(out, '_providerId', { value: pid, enumerable: false });
+  if (out.url && shouldProxy(pid)) {
+    const h = (out.behaviorHints && out.behaviorHints.proxyHeaders && out.behaviorHints.proxyHeaders.request) || {};
+    out.url = `${baseUrl}/hls/manifest.m3u8?url=${b64e(out.url)}&ref=${b64e(h.Referer || '')}&origin=${b64e(h.Origin || '')}`;
   }
-  return stream;
+  return out;
 }
 
 function dedupe(streams) {
@@ -92,6 +97,54 @@ function dedupe(streams) {
     seen.add(k);
     return true;
   });
+}
+
+// Mỗi nguồn tối đa chừng này ms; nguồn chậm/chết bị bỏ qua, không kéo chậm cả danh sách.
+const PROVIDER_TIMEOUT_MS = 15000;
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve([]), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// Hỏi song song nhiều nguồn cùng một phim; lỗi/timeout của nguồn nào chỉ bỏ nguồn đó.
+async function collectFromProviders(list, query) {
+  const results = await Promise.allSettled(
+    list.map((p) => withTimeout(Promise.resolve().then(() => p.resolveStream(query)), PROVIDER_TIMEOUT_MS))
+  );
+  const out = [];
+  for (const r of results) {
+    if (r.status === 'fulfilled' && Array.isArray(r.value)) out.push(...r.value);
+  }
+  return out;
+}
+
+// Phim bấm từ catalog (ID có tiền tố nguồn): giữ stream của nguồn gốc + gom stream
+// cùng phim ở các nguồn khác bằng tên gốc / năm / IMDb lấy từ chi tiết phim.
+async function streamsForPrefixedId(parsed, type) {
+  const { provider, slug, season, episode } = parsed;
+  const key = `streams:${provider.id}:${slug}:${type}:${season}:${episode}`;
+  const result = await cached(key, 5 * 60 * 1000, async () => {
+    const detail = await cached(`meta:${provider.id}:${slug}`, 30 * 60 * 1000, () => provider.detail(slug));
+    const own = withTimeout(
+      Promise.resolve().then(() => provider.streamsFromSlug(slug, type, season, episode)),
+      PROVIDER_TIMEOUT_MS
+    ).catch(() => []);
+    const title = detail && (detail.originalName || detail.name);
+    const others = title
+      ? collectFromProviders(
+          Object.values(providers).filter((p) => p.id !== provider.id),
+          { imdbId: detail.imdbId || undefined, title, year: detail.year, type, season, episode }
+        )
+      : Promise.resolve([]);
+    const [mine, rest] = await Promise.all([own, others]);
+    const all = [...(Array.isArray(mine) ? mine : []), ...rest];
+    return all.length ? all : null; // không cache kết quả rỗng
+  });
+  return result || [];
 }
 
 // ---------- Routes ----------
@@ -158,33 +211,28 @@ router.get('/stream/:type/:id.json', async (req, res) => {
   let streams = [];
   try {
     if (parsed && parsed.provider) {
-      // ID có prefix nguồn (kk_..., nc_...) -> lấy trực tiếp, không cần Cinemeta
-      streams = await parsed.provider.streamsFromSlug(parsed.slug, type, parsed.season, parsed.episode);
+      // ID có prefix nguồn (kk_..., p4k_...) -> nguồn gốc lấy trực tiếp theo slug,
+      // đồng thời tìm cùng phim ở mọi nguồn khác để hiện đủ nguồn khi bấm vào phim.
+      streams = await streamsForPrefixedId(parsed, type);
     } else if (parsed) {
       // IMDb ID -> tra tên phim từ Cinemeta rồi hỏi từng nguồn
       const meta = await cinemeta.getMeta(type, parsed.imdbId);
       if (meta) {
-        const results = await Promise.allSettled(
-          Object.values(providers).map((p) =>
-            p.resolveStream({
-              imdbId: parsed.imdbId,
-              title: meta.name,
-              year: meta.year,
-              type,
-              season: parsed.season,
-              episode: parsed.episode
-            })
-          )
-        );
-        for (const r of results) {
-          if (r.status === 'fulfilled' && Array.isArray(r.value)) streams.push(...r.value);
-        }
+        streams = await collectFromProviders(Object.values(providers), {
+          imdbId: parsed.imdbId,
+          title: meta.name,
+          year: meta.year,
+          type,
+          season: parsed.season,
+          episode: parsed.episode
+        });
       }
     }
   } catch (e) {
     console.warn('[stream] lỗi:', e.message);
   }
-  streams = dedupe(streams.map((s) => wrapProxy(s, base)));
+  // Chất lượng cao nhất lên đầu (xem stream-rank.js)
+  streams = sortStreams(dedupe(streams.map((s) => wrapProxy(s, base))));
   res.json({ streams, cacheMaxAge: 600 });
 });
 
